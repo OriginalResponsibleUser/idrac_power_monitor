@@ -1,8 +1,9 @@
 import logging
 import time
+import string
 import re
 import xml.etree.ElementTree as ET
-from typing import Callable
+from typing import Callable, Optional
 
 import requests
 import urllib3
@@ -60,6 +61,10 @@ class IdracRest:
         self.status: bool = False
         self.power_usage: int = 0
         self.energy_consumption: float = 0
+        self._idrac_version_cache: Optional[int] = None
+        self._idrac_model_name: Optional[str] = None
+        self._firmware_tuple: Optional[tuple[int, int, int, int]] = None
+        self._new_api_unsupported: bool = False
 
     def get_device_info(self) -> dict | None:
         try:
@@ -70,6 +75,7 @@ class IdracRest:
         handle_error(result)
 
         chassis_results = result.json()
+        self._idrac_model_name = chassis_results.get(JSON_MODEL)
         return {
             JSON_NAME: chassis_results[JSON_NAME],
             JSON_MANUFACTURER: chassis_results[JSON_MANUFACTURER],
@@ -86,7 +92,57 @@ class IdracRest:
         handle_error(result)
 
         manager_results = result.json()
-        return manager_results[JSON_FIRMWARE_VERSION]
+        firmware = manager_results[JSON_FIRMWARE_VERSION]
+        self._firmware_tuple = self._parse_firmware_tuple(firmware)
+        return firmware
+
+    def _parse_firmware_tuple(self, version_string: str | None) -> tuple[int, int, int, int]:
+        if not version_string:
+            return (0, 0, 0, 0)
+        try:
+            parts = version_string.split('.')
+            major = int(parts[0]) if len(parts) > 0 else 0
+            minor = int(parts[1]) if len(parts) > 1 else 0
+            patch = int(parts[2]) if len(parts) > 2 else 0
+            build = int(parts[3]) if len(parts) > 3 else 0
+            return (major, minor, patch, build)
+        except (ValueError, TypeError):
+            _LOGGER.warning("Unable to parse firmware version %s", version_string)
+            return (0, 0, 0, 0)
+
+    def _normalize_model(self, model_value: str | None) -> str:
+        if not model_value:
+            return ""
+        model = model_value.replace("PowerEdge", "").strip()
+        allowed = string.ascii_letters + string.digits + " "
+        model = ''.join(ch if ch in allowed else ' ' for ch in model)
+        return re.sub(r'\s+', ' ', model).strip()
+
+    def _detect_idrac_version(self) -> int:
+        if self._idrac_version_cache:
+            return self._idrac_version_cache
+        firmware = self.get_firmware_version()
+        major, *_ = self._firmware_tuple or (0, 0, 0, 0)
+        model = self._normalize_model(self._idrac_model_name)
+
+        version = 8
+        if major >= 3:
+            version = 9
+        if major == 2:
+            version = 8
+        if not firmware and model.startswith("R7"):
+            version = 9
+
+        self._idrac_version_cache = version
+        _LOGGER.info("Detected iDRAC version %s (firmware=%s model=%s)", version, firmware, model)
+        return version
+
+    @property
+    def is_idrac9(self) -> bool:
+        return self._detect_idrac_version() == 9
+
+    def supports_energy_sensor(self) -> bool:
+        return not self.is_idrac9
 
     def get_path(self, path):
         return requests.get(protocol + self.host + path, auth=self.auth, verify=False, timeout=300)
@@ -233,20 +289,65 @@ class IdracRest:
                 _LOGGER.debug(f"Logout failed: {e}")
 
     def update_thermals(self) -> dict:
-        try:
-            req = self.get_path(drac_thermals)
-            handle_error(req)
-            new_thermals = req.json()
-
-        except (RequestException, RedfishConfig, CannotConnect) as e:
-            _LOGGER.debug(f"Couldn't update {self.host} thermals: {e}")
-            new_thermals = None
+        if self.is_idrac9:
+            new_thermals = self._update_thermals_idrac9()
+        else:
+            new_thermals = self._update_thermals_legacy()
 
         if new_thermals != self.thermal_values:
             self.thermal_values = new_thermals
             for callback in self.callback_thermals:
                 callback(self.thermal_values)
         return self.thermal_values
+
+    def _update_thermals_legacy(self) -> dict | None:
+        try:
+            req = self.get_path(drac_thermals)
+            handle_error(req)
+            return req.json()
+        except (RequestException, RedfishConfig, CannotConnect) as e:
+            _LOGGER.debug(f"Couldn't update {self.host} thermals: {e}")
+            return None
+
+    def _update_thermals_idrac9(self) -> dict | None:
+        try:
+            req = self.get_path(drac_thermals)
+            handle_error(req)
+            payload = req.json()
+        except (RequestException, RedfishConfig, CannotConnect) as e:
+            _LOGGER.warning("Failed to fetch iDRAC9 thermal payload: %s", e)
+            return None
+
+        fans = payload.get("Fans") or []
+        temps = payload.get("Temperatures") or []
+
+        normalized = {
+            "Fans": [
+                {
+                    "MemberId": fan.get("MemberId"),
+                    "FanName": fan.get("FanName") or fan.get("Name"),
+                    "Reading": fan.get("Reading")
+                }
+                for fan in fans
+                if fan.get("MemberId")
+            ],
+            "Temperatures": [
+                {
+                    "MemberId": temp.get("MemberId"),
+                    "Name": temp.get("Name"),
+                    "ReadingCelsius": temp.get("ReadingCelsius")
+                }
+                for temp in temps
+                if temp.get("MemberId")
+            ]
+        }
+
+        _LOGGER.debug(
+            "iDRAC9 thermal summary: %s fans, %s temps",
+            len(normalized["Fans"]),
+            len(normalized["Temperatures"])
+        )
+        return normalized
 
     def update_status(self):
         try:
@@ -289,17 +390,15 @@ class IdracRest:
         except:
             pass
             
-        # Get energy consumption using the data endpoint approach
-        try:
-            energy_value = self.get_energy_consumption_via_data_endpoint()
-            
-            if energy_value is not None and energy_value != self.energy_consumption:
-                self.energy_consumption = energy_value
-                for callback in self.callback_energy_consumption:
-                    callback(self.energy_consumption)
-        except Exception as e:
-            _LOGGER.debug(f"Couldn't update {self.host} energy consumption: {e}")
-            # Don't set callbacks to None if we just can't find the energy data
+        if self.supports_energy_sensor():
+            try:
+                energy_value = self.get_energy_consumption_via_data_endpoint()
+                if energy_value is not None and energy_value != self.energy_consumption:
+                    self.energy_consumption = energy_value
+                    for callback in self.callback_energy_consumption:
+                        callback(self.energy_consumption)
+            except Exception as e:
+                _LOGGER.debug(f"Couldn't update {self.host} energy consumption: {e}")
 
 
 class CannotConnect(HomeAssistantError):

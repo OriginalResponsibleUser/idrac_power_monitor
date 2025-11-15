@@ -4,18 +4,18 @@
 ![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/Breina/idrac_power_monitor/validate.yaml)
 ![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/Breina/idrac_power_monitor/hassfest.yaml)
 
-This integration will grab infomations from your Dell servers' iDRAC system :
+This integration will grab information from your Dell servers' iDRAC system :
 
 - Server status
 - Power consumption
 - CPU and air temperature
-- Fan speed
+- Fan speed (limited to what each iDRAC firmware reports)
 
 You can also start and shutdown the server from Home Assistant.
 
 For this to work, the Redfish service must be running on it.
 
-Tested on iDRAC 7 and 8 on multiple Dell PowerEdge servers.
+Tested on iDRAC 7 and 8 on multiple Dell PowerEdge servers. iDRAC 9 (14th gen) is supported for temperatures/fans/power, but cumulative energy consumption is not exposed by Dell's API yet.
 
 ## Screenshots
 
