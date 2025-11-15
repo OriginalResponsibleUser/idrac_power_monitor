@@ -5,15 +5,16 @@ import asyncio
 import logging
 
 from homeassistant.components.sensor import (
-    SensorEntity, 
-    SensorEntityDescription, 
-    SensorStateClass, 
-    SensorDeviceClass
+    SensorEntity,
+    SensorEntityDescription,
+    SensorStateClass,
+    SensorDeviceClass,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.exceptions import PlatformNotReady
+from homeassistant.const import UnitOfTemperature
 
 from .const import (DOMAIN, DATA_IDRAC_REST_CLIENT, JSON_MODEL, JSON_MANUFACTURER, JSON_SERIAL_NUMBER, DATA_IDRAC_INFO,
                     DATA_IDRAC_FIRMWARE, DATA_IDRAC_THERMAL)
@@ -75,21 +76,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
     _LOGGER.debug(f"Adding new devices to device info {('serial', serial)}")
 
-    entities = [
-        IdracCurrentPowerSensor(hass, rest_client, device_info, f"{serial}_{name}_power", name)
-    ]
-
-    if rest_client.supports_energy_sensor():
-        entities.append(
-            IdracEnergyConsumptionSensor(
-                hass, rest_client, device_info, f"{serial}_{name}_energy", name
-            )
-        )
-    else:
+    supports_energy = rest_client.supports_energy_sensor()
+    if not supports_energy:
         _LOGGER.info(
-            "Energy consumption not available on iDRAC 9 (%s). Skipping sensor.",
+            "Energy consumption not available on iDRAC 9 (%s). Sensor disabled by default.",
             serial,
         )
+
+    entities = [
+        IdracCurrentPowerSensor(hass, rest_client, device_info, f"{serial}_{name}_power", name),
+        IdracEnergyConsumptionSensor(
+            hass,
+            rest_client,
+            device_info,
+            f"{serial}_{name}_energy",
+            name,
+            supports_energy,
+        ),
+    ]
 
     for i, fan in enumerate(thermal_info['Fans']):
         member_id = fan['MemberId']
@@ -186,7 +190,7 @@ class IdracTempSensor(SensorEntity):
             icon='mdi:thermometer',
             device_class=SensorDeviceClass.TEMPERATURE,
             state_class=SensorStateClass.MEASUREMENT,
-            native_unit_of_measurement='°C',
+            native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         )
 
         self._attr_device_info = device_info
@@ -212,7 +216,7 @@ class IdracTempSensor(SensorEntity):
 class IdracEnergyConsumptionSensor(SensorEntity):
     """The iDRAC's energy consumption sensor entity."""
 
-    def __init__(self, hass, rest: IdracRest, device_info, unique_id, name):
+    def __init__(self, hass, rest: IdracRest, device_info, unique_id, name, supports_energy: bool):
         self.hass = hass
         self.rest = rest
 
@@ -228,8 +232,11 @@ class IdracEnergyConsumptionSensor(SensorEntity):
         self._attr_device_info = device_info
         self._attr_unique_id = unique_id
         self._attr_has_entity_name = True
+        self._attr_entity_registry_enabled_default = supports_energy
 
         self._attr_native_value = None
+        if not supports_energy:
+            self._attr_available = False
 
         self.rest.register_callback_energy_consumption(self.update_value)
 
